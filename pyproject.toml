@@ -1,21 +1,22 @@
 [project]
 name = "mhc-gsm8k"
 version = "0.1.0"
-description = "Multi-head controller for GSM8K"
+description = "DeepSeek V4 hyper-connection fine-tuning and GSM8K routing experiments"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     # Core
     "gymnasium>=0.29.0",
-    "torch>=2.2.0",
+    "torch>=2.11",
     "numpy>=1.26.0",
 
     # HF stack
     "accelerate>=0.30.0",
-    "transformers>=4.44.0",
+    "transformers==5.27.1",
     "datasets>=2.20.0",
-    "tokenizers>=0.19.0",
-    "safetensors>=0.4.0",
+    "tokenizers>=0.23.1",
+    "safetensors>=0.8.0",
+    "huggingface-hub>=2.4.0",
 
     # RL
     "scipy>=1.11.0",
@@ -59,6 +60,9 @@ obs = [
     "opentelemetry-api>=1.25.0",
     "opentelemetry-sdk>=1.25.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.black]
 line-length = 100
