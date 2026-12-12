@@ -82,7 +82,7 @@ for channel in ("", "indexer."):
         _NAMES[f"self_attn.compressor.{channel}{field}"] = f"attn.{channel}compressor.{source}"
 
 
-def _load_layer(cfg, idx, path, device, rotary):
+def _load_layer(cfg, idx, path, device, rotary, *, expert_loader=None):
     with torch.device("meta"):
         layer = v4.DeepseekV4DecoderLayer(cfg, idx)
     # the rotary frequencies are nonpersistent buffers, absent from the checkpoint.
@@ -100,6 +100,9 @@ def _load_layer(cfg, idx, path, device, rotary):
                 return _dequantize(value, scale.to(device))
             return value
 
+        if expert_loader is not None:
+            layer.mlp.experts = expert_loader(layer.mlp.experts, shard, prefix + "ffn.experts.")
+
         # allocate the two large expert stacks once. avoid a second 13 gb copy for cat.
         for key, tensor in layer.state_dict().items():
             if key.startswith("mlp.experts."):
@@ -107,11 +110,12 @@ def _load_layer(cfg, idx, path, device, rotary):
             else:
                 value = read(_NAMES[key])
                 state[key] = value.float() if key.endswith("norm.weight") else value
-        for i in range(cfg.n_routed_experts):
-            gate, up = state["mlp.experts.gate_up_proj"][i].chunk(2, dim=0)
-            gate.copy_(read(f"ffn.experts.{i}.w1.weight"))
-            up.copy_(read(f"ffn.experts.{i}.w3.weight"))
-            state["mlp.experts.down_proj"][i].copy_(read(f"ffn.experts.{i}.w2.weight"))
+        if expert_loader is None:
+            for i in range(cfg.n_routed_experts):
+                gate, up = state["mlp.experts.gate_up_proj"][i].chunk(2, dim=0)
+                gate.copy_(read(f"ffn.experts.{i}.w1.weight"))
+                up.copy_(read(f"ffn.experts.{i}.w3.weight"))
+                state["mlp.experts.down_proj"][i].copy_(read(f"ffn.experts.{i}.w2.weight"))
     layer.load_state_dict(state, strict=True, assign=True)
     return layer.requires_grad_(False).eval()
 
@@ -171,8 +175,7 @@ def _run_layer(layer, rotary, hidden, ids, mask, batch_size, capture):
         }
 
 
-def _finish(cfg, path, captured, hidden, mask):
-    device = hidden.device
+def _load_head(cfg, path, device):
     head = v4.DeepseekV4HyperHead(cfg).to(device)
     norm = v4.DeepseekV4RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps).to(device)
     with safe_open(path, framework="pt", device="cpu") as shard:
@@ -180,6 +183,12 @@ def _finish(cfg, path, captured, hidden, mask):
             {key: shard.get_tensor(key.replace("hc_", "hc_head_")) for key in head.state_dict()}
         )
         norm.weight.copy_(shard.get_tensor("norm.weight"))
+    return head, norm
+
+
+def _finish(cfg, path, captured, hidden, mask):
+    device = hidden.device
+    head, norm = _load_head(cfg, path, device)
     last = hidden[torch.arange(len(mask), device=device), mask.sum(1) - 1]
     captured["features"] = norm(head(last.unsqueeze(1))).squeeze(1)
     captured["norm"] = norm.weight.detach()
