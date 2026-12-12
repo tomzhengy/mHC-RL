@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from routing import MultiStreamDecoder, greedy_decode, apply_mixing, compute_stream_diagnostics
+from rl.routing import MultiStreamDecoder, greedy_decode, apply_mixing, compute_stream_diagnostics
 
 
 # ============================================================================
