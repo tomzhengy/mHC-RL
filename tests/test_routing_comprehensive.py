@@ -2,6 +2,7 @@ import gc
 import json
 import re
 import time
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -62,7 +63,7 @@ def base_model(model_name, device):
     dtype = torch.float16 if device == "cuda" else torch.float32
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
-        torch_dtype=dtype,
+        dtype=dtype,
         trust_remote_code=True,
     )
     # Manually move to device (don't use device_map for single GPU)
@@ -109,6 +110,8 @@ def test_prompts():
 def gsm8k_samples():
     """Load a few GSM8K samples for behavioral testing."""
     data_path = Path("data/gsm8k_train.jsonl")
+    if not data_path.exists():
+        data_path = Path(__file__).resolve().parents[1] / "rl/data/gsm8k_train.jsonl"
     if not data_path.exists():
         pytest.skip("GSM8K data not found. Run scripts/prepare_data.py first.")
     
@@ -876,63 +879,75 @@ class TestSpeedAndDeterminism:
 # Test 7: Behavioral Validation on Task Slice
 # ============================================================================
 
-class TestBehavioralValidation:
-    """
-    Show routing changes accuracy in a measurable way.
-    
-    Pass criteria:
-    - Accuracy differs across g values
-    """
-    
-    @staticmethod
-    def extract_answer(text: str) -> str | None:
-        """Extract numeric answer from generated text."""
-        # Look for patterns like "= 42", "is 42", "answer is 42"
-        patterns = [
-            r"=\s*(-?\d+(?:,\d+)*(?:\.\d+)?)",
-            r"(?:is|equals?|answer)\s*[:=]?\s*(-?\d+(?:,\d+)*(?:\.\d+)?)",
-            r"\$(-?\d+(?:,\d+)*(?:\.\d+)?)\$",
-            r"(-?\d+(?:,\d+)*(?:\.\d+)?)\s*$",
+def _numeric_answer(text: str) -> Decimal | None:
+    # use the final value, including signed decimals and thousands separators.
+    text = text.split("\nQuestion:", 1)[0]
+    numbers = re.findall(
+        r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)",
+        text.replace("−", "-").replace("$", ""),
+    )
+    return Decimal(numbers[-1].replace(",", "")) if numbers else None
+
+
+def test_numeric_answer_ignores_intermediate_results_and_later_questions():
+    answer = "48 / 2 = 24 clips. 48 + 24 = 72. The answer is 72.\n\nQuestion: A group of 12"
+    assert _numeric_answer(answer) == Decimal("72")
+    assert _numeric_answer("The balance is -$1,234.50") == Decimal("-1234.50")
+    assert _numeric_answer("unknown") is None
+
+
+def _gsm8k_rewards(model, tokenizer, device, samples, gates, *, max_length, max_new_tokens):
+    rewards = {g: [] for g in gates}
+    instruction = "Reply with only the final numeric answer. Omit units and explanations."
+    for start in range(0, len(samples), 10):
+        batch = samples[start : start + 10]
+        chats = [
+            [{"role": "user", "content": f"{item['question']}\n\n{instruction}"}]
+            for item in batch
         ]
-        
-        for pattern in patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                return match.group(1).replace(",", "")
-        
-        return None
-    
+        inputs = tokenizer.apply_chat_template(
+            chats,
+            add_generation_prompt=True,
+            padding=True,
+            truncation=True,
+            max_length=max_length,
+            tokenizer_kwargs={"padding_side": "left"},
+            return_dict=True,
+            return_tensors="pt",
+        ).to(device)
+        for g in gates:
+            ids = greedy_decode(
+                model,
+                inputs.input_ids,
+                attention_mask=inputs.attention_mask,
+                max_new_tokens=max_new_tokens,
+                g=g,
+                eos_token_id=tokenizer.eos_token_id,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+            # skip the entire padded prompt and stop at each row's first eos.
+            answers = ids[:, inputs.input_ids.size(1) :].tolist()
+            for item, answer in zip(batch, answers, strict=True):
+                if tokenizer.eos_token_id in answer:
+                    answer = answer[: answer.index(tokenizer.eos_token_id)]
+                text = tokenizer.decode(answer, skip_special_tokens=True)
+                expected = Decimal(item["final_answer"].replace(",", ""))
+                rewards[g].append(float(_numeric_answer(text) == expected))
+    return rewards
+
+
+class TestBehavioralValidation:
     def test_accuracy_varies_with_g(self, wrapped_model, tokenizer, device, gsm8k_samples):
-        """Test that accuracy varies with different g values."""
+        """measure accuracy across mixing gates on the same fifty questions."""
         wrapped_model.eval()
-        # Use first 50 samples for speed
-        samples = gsm8k_samples[:50]
-        
-        results = {g: {"correct": 0, "total": 0} for g in [0.0, 0.5, 1.0]}
-        
-        for sample in samples:
-            question = sample["question"]
-            expected = sample["final_answer"]
-            
-            prompt = f"Question: {question}\nAnswer: Let me solve this step by step."
-            inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512).to(device)
-            
-            for g in results.keys():
-                output_ids = greedy_decode(
-                    wrapped_model,
-                    inputs.input_ids,
-                    max_new_tokens=150,
-                    g=g,
-                    eos_token_id=tokenizer.eos_token_id,
-                )
-                
-                generated = tokenizer.decode(output_ids[0], skip_special_tokens=True)
-                predicted = self.extract_answer(generated)
-                
-                results[g]["total"] += 1
-                if predicted == expected:
-                    results[g]["correct"] += 1
-        
+        rewards = _gsm8k_rewards(
+            wrapped_model, tokenizer, device, gsm8k_samples[:50], [0.0, 0.5, 1.0],
+            max_length=512, max_new_tokens=150,
+        )
+        results = {
+            g: {"correct": int(sum(values)), "total": len(values)} for g, values in rewards.items()
+        }
+
         # Print results
         print("\n" + "=" * 50)
         print("Accuracy by g value:")
@@ -961,33 +976,11 @@ class TestRLLearnability:
     def test_reward_signal_exists(self, wrapped_model, tokenizer, device, gsm8k_samples):
         """Test that different g values can produce different rewards."""
         wrapped_model.eval()
-        # Take 10 samples
-        samples = gsm8k_samples[:10]
-        
-        rewards_by_g = {g: [] for g in [0.0, 0.25, 0.5, 0.75, 1.0]}
-        
-        for sample in samples:
-            question = sample["question"]
-            expected = sample["final_answer"]
-            
-            prompt = f"Question: {question}\nAnswer:"
-            inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=256).to(device)
-            
-            for g in rewards_by_g.keys():
-                output_ids = greedy_decode(
-                    wrapped_model,
-                    inputs.input_ids,
-                    max_new_tokens=100,
-                    g=g,
-                    eos_token_id=tokenizer.eos_token_id,
-                )
-                
-                generated = tokenizer.decode(output_ids[0], skip_special_tokens=True)
-                predicted = TestBehavioralValidation.extract_answer(generated)
-                
-                reward = 1.0 if predicted == expected else 0.0
-                rewards_by_g[g].append(reward)
-        
+        rewards_by_g = _gsm8k_rewards(
+            wrapped_model, tokenizer, device, gsm8k_samples[:10], [0.0, 0.25, 0.5, 0.75, 1.0],
+            max_length=256, max_new_tokens=100,
+        )
+
         # Print reward distribution
         print("\n" + "=" * 50)
         print("Reward distribution by g:")
