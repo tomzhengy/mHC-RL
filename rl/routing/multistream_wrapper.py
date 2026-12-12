@@ -12,6 +12,7 @@ This design:
 
 import torch
 import torch.nn as nn
+from transformers.masking_utils import create_causal_mask
 from typing import Optional, Union, Literal
 from dataclasses import dataclass
 
@@ -196,24 +197,14 @@ class MultiStreamDecoder(nn.Module):
         if position_ids is None:
             position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
         
-        # Prepare attention mask in the format expected by the model
-        # HF models expect either None or a properly formatted causal mask
-        # We'll let the model handle causal masking internally by passing None
-        # when we have a simple "all ones" mask
-        prepared_attention_mask = None
-        if attention_mask is not None:
-            # Check if it's a simple "all ones" mask - if so, pass None
-            if not (attention_mask == 1).all():
-                # Convert to float and create proper 4D mask
-                # Shape: (batch, 1, seq, seq) for causal attention
-                prepared_attention_mask = attention_mask[:, None, None, :].to(dtype)
-                # Create causal mask
-                causal_mask = torch.triu(
-                    torch.ones(seq_len, seq_len, device=device, dtype=dtype) * float("-inf"),
-                    diagonal=1
-                )
-                # Combine with padding mask
-                prepared_attention_mask = causal_mask.unsqueeze(0).unsqueeze(0) + (1 - prepared_attention_mask) * float("-inf")
+        # eager needs an explicit causal mask even when all tokens are valid.
+        prepared_attention_mask = create_causal_mask(
+            config=self.base.config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=None,
+            position_ids=position_ids,
+        )
         
         # Compute rotary embeddings (required by newer HF models like Qwen2)
         position_embeddings = None
@@ -247,8 +238,8 @@ class MultiStreamDecoder(nn.Module):
             
             layer_outputs = layer(x, **layer_kwargs)
             
-            # HF layers return (hidden_states, ..., optional_kv_cache)
-            y = layer_outputs[0]
+            # newer decoder layers return the whole batch as a tensor.
+            y = layer_outputs if isinstance(layer_outputs, torch.Tensor) else layer_outputs[0]
             
             if use_cache:
                 new_past_key_values.append(layer_outputs[-1])
