@@ -12,10 +12,22 @@ from rl.deepseek.offload import load_backbone
 from tests.test_offload import _stage
 
 
-@pytest.mark.parametrize("arm", ["lora", "joint", "both", "last_bias", "joint_scalar"])
-def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
+@pytest.mark.parametrize(
+    ("arm", "task"),
+    [
+        ("lora", None),
+        ("joint", None),
+        ("both", None),
+        ("last_bias", None),
+        ("joint_scalar", None),
+        ("lora", "banking77"),
+        ("lora", "trec"),
+        ("joint_scalar", "trec"),
+    ],
+)
+def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm, task):
     reference = _stage(tmp_path, monkeypatch)
-    words = ["[pad]", "[bos]", "[unk]", "refund", "lost", "card", "Intent", ":"]
+    words = ["[pad]", "[bos]", "[unk]", "refund", "lost", "card", "Intent", "Label", ":"]
     tokenizer = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="[unk]"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
     tok = PreTrainedTokenizerFast(
@@ -37,6 +49,10 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
         lowdim.configure(model, arm)
     texts = ["refund", "lost card"]
     ids, mask = banking.pad(tok, banking.encode(tok, texts))
+    if task == "trec":
+        # construct the training prompt independently, including the exact label suffix.
+        ids, mask = banking.pad(tok, [[1, 3, 7, 8], [1, 4, 5, 7, 8]])
+    expected_ids = ids.clone()
     with torch.no_grad():
         for name, param in model.named_parameters():
             if param.requires_grad and name.endswith((".rows", ".lora_b", ".delta", ".shift")):
@@ -55,7 +71,8 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
     file = tmp_path / "adapter.pt"
     torch.save(
         {
-            "snapshot": lowdim._snapshot(model) if constrained else model.snapshot(),
+            "snapshot": lowdim._snapshot(model) if constrained or task else model.snapshot(),
+            **({"task": task} if task else {}),
             **({"pair": [1, 4]} if arm == "joint_scalar" else {}),
             "classes": classes,
             "arm": arm,
@@ -74,6 +91,7 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
 
     def verify_logits(model, ids, mask):
         assert not model.training and not torch.is_grad_enabled()
+        assert torch.equal(ids, expected_ids)
         actual = original(model, ids, mask)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         return actual

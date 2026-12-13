@@ -1,4 +1,4 @@
-"""classify banking requests with a saved all-layer adapter and local flash base weights."""
+"""classify requests with a saved all-layer adapter and local flash base weights."""
 
 import argparse
 import json
@@ -32,11 +32,13 @@ def predict(
     # match the backbone loader's local path override and keep progress off stdout.
     weights = Path(os.environ.get("DEEPSEEK_WEIGHTS", weights))
     tokenizer = AutoTokenizer.from_pretrained(weights, local_files_only=True)
-    ids, mask = banking.pad(tokenizer, banking.encode(tokenizer, texts))
+    # the five task checkpoints use a different readout prompt from banking77.
+    suffix = "\nIntent:" if saved.get("task", "banking77") == "banking77" else "\nLabel:"
+    ids, mask = banking.pad(tokenizer, banking.encode(tokenizer, texts, suffix_text=suffix))
     with redirect_stdout(sys.stderr):
         backbone = load_backbone(weights, "cuda", resident_layers)
     model = AllLayerClassifier(*backbone, classes=len(classes), rank=8).eval()
-    if saved.get("arm") in ("both", "last_bias", "joint_scalar"):
+    if saved.get("arm") in ("lora", "both", "last_bias", "joint_scalar"):
         lowdim.configure(model, saved["arm"])
         lowdim.restore(model, saved)
     else:
