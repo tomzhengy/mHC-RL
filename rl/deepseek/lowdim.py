@@ -23,6 +23,9 @@ from .tune import _metrics
 RATES = {"lora": 5e-5, "classifier": 1e-4, "mix_bias": 1e-3, "post_scale": 1e-4}
 
 
+LAST_RATES = {"lora": RATES["lora"], "classifier": RATES["classifier"], "mix_bias": 0.1}
+
+
 def _save(path, data):
     temp = path.with_suffix(".tmp")
     torch.save(data, temp)
@@ -51,11 +54,15 @@ def _snapshot(model):
 @torch.no_grad()
 def restore(model, checkpoint):
     """load a compact constrained checkpoint or the lora subset of a prior control."""
-    if checkpoint["revision"] != stream.REVISION or checkpoint["arm"] not in ("lora", "both"):
+    if checkpoint["revision"] != stream.REVISION or checkpoint["arm"] not in (
+        "lora",
+        "both",
+        "last_bias",
+    ):
         raise ValueError("expected a matched lora or constrained checkpoint")
     params = _adapters(model)
     delta = extras(model)
-    if checkpoint["arm"] == "both":
+    if checkpoint["arm"] != "lora":
         params.update(delta)
     else:
         for p in delta.values():
@@ -89,7 +96,7 @@ def _groups(model):
     return groups
 
 
-def _fit(models, seeds, data, *, steps=None, controls=False):
+def _fit(models, seeds, data, *, steps=None, controls=False, rates=RATES):
     ids, mask, y, splits, _ = data
     train = splits["train"]
     streams = [torch.Generator().manual_seed(s) for s in seeds]
@@ -99,7 +106,7 @@ def _fit(models, seeds, data, *, steps=None, controls=False):
             p.requires_grad_(not controls)
     groups = [_groups(m) for m in models]
     optimizers = [
-        torch.optim.AdamW([{"params": ps, "lr": RATES[k]} for k, ps in g.items()], weight_decay=0)
+        torch.optim.AdamW([{"params": ps, "lr": rates[k]} for k, ps in g.items()], weight_decay=0)
         for g in groups
     ]
     history = [[] for m in models]
@@ -237,10 +244,11 @@ def _check_reference(path, data, digest, seeds):
     return controls, expected
 
 
-def run(model, data, fresh, heads, controls, output, *, smoke=False):
+def run(model, data, fresh, heads, controls, output, *, smoke=False, last_bias=False):
     names = data[-1]
     seeds = list(heads)
-    configure(model, "both")
+    arm = "last_bias" if last_bias else "both"
+    configure(model, arm)
     models = parallel.replicate(model, len(seeds))
     for m, seed in zip(models, seeds, strict=True):
         torch.manual_seed(seed)
@@ -255,9 +263,11 @@ def run(model, data, fresh, heads, controls, output, *, smoke=False):
             for measured, target in zip(probe, ref, strict=True):
                 for key in ("loss", "grad_norms"):
                     torch.testing.assert_close(measured[key], target[key], rtol=1e-5, atol=1e-7)
-        restore(m, {"snapshot": snap, "arm": "both", "revision": stream.REVISION})
+        restore(m, {"snapshot": snap, "arm": arm, "revision": stream.REVISION})
     print("matched control probe, starting fresh optimizers", flush=True)
-    first, history = _fit(models, seeds, data, steps=2 if smoke else None)
+    first, history = _fit(
+        models, seeds, data, steps=2 if smoke else None, rates=LAST_RATES if last_bias else RATES
+    )
     torch.testing.assert_close(first, baseline, atol=0, rtol=0)
     for seed, m, steps, probe in zip(seeds, models, history, probes, strict=True):
         folder = output / str(seed)
@@ -269,17 +279,19 @@ def run(model, data, fresh, heads, controls, output, *, smoke=False):
             for key in ("lora_b", "mix_bias", "post_scale")
         }
         n = len(m.layers)
+        post_sites = 0 if last_bias else 2 * n
+        min_mix_sites = 1 if last_bias else 2 * n - 1
         if (
             updates["lora_b"] != 3 * n
-            or updates["post_scale"] != 2 * n
-            or updates["mix_bias"] < 2 * n - 1
+            or updates["post_scale"] != post_sites
+            or updates["mix_bias"] < min_mix_sites
         ):
             raise ValueError(f"incomplete parameter updates: {updates}")
         print(f"{seed} trainable {counts}, changed sites {updates}", flush=True)
         _save(
-            folder / "both.pt",
+            folder / f"{arm}.pt",
             {
-                "arm": "both",
+                "arm": arm,
                 "classes": names,
                 "seed": seed,
                 "revision": stream.REVISION,
@@ -297,6 +309,18 @@ def run(model, data, fresh, heads, controls, output, *, smoke=False):
         rows = splits["val"][:128]
         fresh = (ids[rows], mask[rows], y[rows], rows)
     x, w, labels, indices = fresh
+    if last_bias:
+        # reuse the prespecified lora control scores from the main paired experiment.
+        for m, seed in zip(models, seeds, strict=True):
+            restore(m, _load(output / str(seed) / "last_bias.pt"))
+        joint, _ = _score(models, x, w)
+        for seed, b in zip(seeds, joint, strict=True):
+            _save(
+                output / str(seed) / "fresh.pt",
+                {"labels": labels, "indices": indices, "logits": {arm: b}},
+            )
+        print("last block holdout complete", flush=True)
+        return
     for m, (saved, _) in zip(models, controls, strict=True):
         restore(m, saved)
     native = parallel.replicate(models[0], 2)[1]
@@ -343,6 +367,11 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, default=[41, 42, 43])
     parser.add_argument("--resident-layers", type=int, default=34)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--last-bias",
+        action="store_true",
+        help="only add final ffn mixing biases to lora for a fresh holdout ablation",
+    )
     args = parser.parse_args()
     weights = Path(os.environ.get("DEEPSEEK_WEIGHTS", args.weights))
     tok = AutoTokenizer.from_pretrained(weights, local_files_only=True)
@@ -360,13 +389,17 @@ def main():
         )
     if args.smoke:
         recipe.update(smoke=True, epochs=1, max_steps=2)
+    if args.last_bias:
+        recipe.update(arm="last_bias", lr=LAST_RATES)
     recipe.update(resident_layers=args.resident_layers)
     args.output.mkdir(parents=True, exist_ok=False)
     _json(args.output / "recipe.json", recipe)
     model = AllLayerClassifier(
         *load_backbone(weights, "cuda", args.resident_layers), classes=len(data[-1])
     )
-    run(model, data, fresh, heads, controls, args.output, smoke=args.smoke)
+    run(
+        model, data, fresh, heads, controls, args.output, smoke=args.smoke, last_bias=args.last_bias
+    )
     print(f"peak GPU GiB {torch.cuda.max_memory_allocated() / 2**30:.2f}", flush=True)
 
 

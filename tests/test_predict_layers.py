@@ -12,7 +12,7 @@ from rl.deepseek.offload import load_backbone
 from tests.test_offload import _stage
 
 
-@pytest.mark.parametrize("arm", ["lora", "joint", "both"])
+@pytest.mark.parametrize("arm", ["lora", "joint", "both", "last_bias"])
 def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
     reference = _stage(tmp_path, monkeypatch)
     words = ["[pad]", "[bos]", "[unk]", "refund", "lost", "card", "Intent", ":"]
@@ -32,7 +32,7 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
         classes=len(classes),
     ).eval()
     model.set_mhc(arm == "joint")
-    if arm == "both":
+    if arm in ("both", "last_bias"):
         lowdim.configure(model, arm)
     texts = ["refund", "lost card"]
     ids, mask = banking.pad(tok, banking.encode(tok, texts))
@@ -52,7 +52,9 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
     file = tmp_path / "adapter.pt"
     torch.save(
         {
-            "snapshot": lowdim._snapshot(model) if arm == "both" else model.snapshot(),
+            "snapshot": lowdim._snapshot(model)
+            if arm in ("both", "last_bias")
+            else model.snapshot(),
             "classes": classes,
             "arm": arm,
             "seed": 41,

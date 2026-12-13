@@ -37,6 +37,7 @@ def configure(
     """reset mhc to the pretrained values and enable only the requested deltas."""
     modes = {
         "lora": (),
+        "last_bias": ("mix_bias",),
         "mix_bias": ("mix_bias",),
         "post_scale": ("post_scale",),
         "both": ("mix_bias", "post_scale"),
@@ -50,7 +51,7 @@ def configure(
         raise ValueError(f"depth must be between 1 and {count}")
 
     groups = {key: [] for key in modes[mode]}
-    for i, _, hc in _sites(model):
+    for i, side, hc in _sites(model):
         hc.requires_grad_(False)
         hc.zero_grad(set_to_none=True)
         # the all-layer classifier may still hold a previous full-row update.
@@ -60,6 +61,8 @@ def configure(
             if is_parametrized(hc, field):
                 remove_parametrizations(hc, field, leave_parametrized=False)
             if i < count - depth or key not in groups:
+                continue
+            if mode == "last_bias" and (i != count - 1 or side != "ffn_hc"):
                 continue
             # base packs pre, post, then the n by n mixing logits before sinkhorn.
             n = hc.hc_mult

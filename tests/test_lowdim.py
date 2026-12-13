@@ -159,3 +159,18 @@ def test_reject_missing_post_updates(tmp_path, monkeypatch, tiny):
     with pytest.raises(ValueError, match="incomplete parameter updates"):
         lowdim.run(model, data, None, heads, [(control, None)], tmp_path, smoke=True)
     assert not (tmp_path / "41/both.pt").exists()
+
+
+def test_last_ffn_joint_ablation(tmp_path, monkeypatch, tiny):
+    model, _, data, fresh = tiny
+    heads = {41: deepcopy(model.classifier.state_dict())}
+    ref = _serial_control(model, 41, data)
+    lowdim.run(model, data, fresh, heads, [ref], tmp_path, last_bias=True)
+    saved = lowdim._load(tmp_path / "41" / "last_bias.pt")
+    trained = lowdim._load(tmp_path / "41" / "fresh.pt")
+    assert set(extras(model)) == {"layers.2.ffn_hc.mix_bias"}
+    assert saved["snapshot"]["layers.2.ffn_hc.mix_bias"].count_nonzero()
+    configure(model, "last_bias")
+    lowdim.restore(model, saved)
+    with torch.no_grad():
+        assert torch.equal(model.eval()(fresh[0], fresh[1]), trained["logits"]["last_bias"])

@@ -36,8 +36,8 @@ def predict(
     with redirect_stdout(sys.stderr):
         backbone = load_backbone(weights, "cuda", resident_layers)
     model = AllLayerClassifier(*backbone, classes=len(classes), rank=8).eval()
-    if saved.get("arm") == "both":
-        lowdim.configure(model, "both")
+    if saved.get("arm") in ("both", "last_bias"):
+        lowdim.configure(model, saved["arm"])
         lowdim.restore(model, saved)
     else:
         model.restore(saved["snapshot"])
