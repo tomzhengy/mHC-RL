@@ -97,6 +97,46 @@ def test_checkpointed_gradients_match_native_slices(tiny):
         assert hc.parametrizations.scale.original.grad is None
 
 
+@pytest.mark.parametrize("pair", [(1, 4), (1, 3)])
+def test_joint_scalar_gradient_matches_native_direction(tiny, pair):
+    model, ids, mask = tiny
+    model.train()
+    labels = torch.tensor([0, 1, 1, 2])
+    hc = model.layers[-1].ffn_hc
+    native = hc.base.detach().clone()
+    hc.base.requires_grad_(True)
+    original = model(ids, mask)
+    F.cross_entropy(original, labels).backward()
+    n = hc.hc_mult
+    i, j = (x - 1 for x in pair)
+    grad = hc.base.grad[2 * n :].view(n, n)
+    expected = grad[i, j] + grad[j, i] - grad[i, i] - grad[j, j]
+    model.zero_grad(set_to_none=True)
+    groups = configure(model, "joint_scalar", pair=pair)
+    (shift,) = groups["shift"]
+    assert extras(model) == {"layers.2.ffn_hc.shift": shift}
+    assert shift.ndim == 0 and shift.item() == 0 and shift.requires_grad
+    logits = model(ids, mask)
+    torch.testing.assert_close(logits, original, rtol=0, atol=0)
+    F.cross_entropy(logits, labels).backward()
+    torch.testing.assert_close(shift.grad, expected, atol=1e-8, rtol=1e-5)
+    assert shift.grad != 0 and hc.parametrizations.base.original.grad is None
+    with torch.no_grad():
+        shift.fill_(0.5)
+    target = native.clone()
+    matrix = target[2 * n :].view(n, n)
+    matrix[i, j] += 0.5
+    matrix[j, i] += 0.5
+    matrix[i, i] -= 0.5
+    matrix[j, j] -= 0.5
+    assert torch.equal(hc.base, target)
+    with pytest.raises(ValueError):
+        configure(model, "joint_scalar", pair=(1, n + 1))
+    assert torch.equal(hc.base, target)
+    configure(model, "lora")
+    assert not extras(model) and torch.equal(hc.base, native)
+
+
 def test_optimizer_reset_and_checkpoint_replay(tiny, tmp_path):
     model, ids, mask = tiny
     model.eval()

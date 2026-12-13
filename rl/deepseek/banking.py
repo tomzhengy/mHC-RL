@@ -33,9 +33,9 @@ def _read(root: Path, split: str):
         return [(row["text"], row["category"]) for row in csv.DictReader(src)]
 
 
-def encode(tokenizer, texts):
+def encode(tokenizer, texts, *, suffix_text="\nIntent:"):
     # clip the request before appending the common readout tokens.
-    suffix = tokenizer.encode("\nIntent:", add_special_tokens=False)
+    suffix = tokenizer.encode(suffix_text, add_special_tokens=False)
     prefix = [tokenizer.bos_token_id]
     budget = MAX_LENGTH - len(suffix) - len(prefix)
     requests = tokenizer(texts, add_special_tokens=False, truncation=True, max_length=budget)

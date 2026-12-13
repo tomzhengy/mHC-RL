@@ -135,22 +135,71 @@ def test_misaligned_rows_and_invalid_logits(runs, source, filename, key):
         assess.assess(*runs, None)
 
 
-def test_last_bias_uses_paired_control_and_checks_seeds(runs):
+@pytest.mark.parametrize("arm", ["last_bias", "joint_scalar"])
+def test_ablation_uses_paired_control_and_checks_seeds(runs, arm):
     source, _, data = runs
     root = data / "last"
     root.mkdir()
     recipe = json.loads((source / "recipe.json").read_text())
-    recipe["arm"] = "last_bias"
+    recipe["arm"] = arm
+    if arm == "joint_scalar":
+        recipe.update(pair=[1, 4], lr={"lora": 5e-5, "classifier": 1e-4, "shift": 0.1})
     for seed in recipe["seeds"]:
         record = torch.load(source / str(seed) / "fresh.pt", weights_only=True)
-        record["logits"] = {"last_bias": record["logits"]["lora"]}
+        record["logits"] = {arm: record["logits"]["lora"]}
         (root / str(seed)).mkdir()
         torch.save(record, root / str(seed) / "fresh.pt")
     (root / "recipe.json").write_text(json.dumps(recipe))
-    out = assess.assess(*runs, None, last_bias=root)["fresh_last_bias_exploratory"]
-    assert out["mean"]["last_bias"] == out["mean"]["lora"]
+    out = assess.assess(*runs, None, **{arm: root})[f"fresh_{arm}_exploratory"]
+    assert out["mean"][arm] == out["mean"]["lora"]
     assert out["paired_accuracy_delta_ci95"] == [0, 0]
+    if arm == "joint_scalar":
+        (root / "recipe.json").write_text(json.dumps(dict(recipe, pair=[2, 3])))
+        with pytest.raises(ValueError, match="pair"):
+            assess.assess(*runs, None, joint_scalar=root)
     recipe["seeds"].pop()
     (root / "recipe.json").write_text(json.dumps(recipe))
     with pytest.raises(ValueError, match="unpaired"):
-        assess.assess(*runs, None, last_bias=root)
+        assess.assess(*runs, None, **{arm: root})
+
+
+def test_direct_joint_minus_transfer_pairing_and_control_replay(runs):
+    output, _, data = runs
+    joint, transferred = data / "joint", data / "transfer"
+    transferred.mkdir()
+    joint.mkdir()
+    with pytest.raises(ValueError, match="requires joint"):
+        assess.assess(*runs, None, transfer=transferred)
+    recipe = json.loads((output / "recipe.json").read_text())
+    recipe.update(
+        arm="joint_scalar", pair=[1, 4], lr={"lora": 5e-5, "classifier": 1e-4, "shift": 0.1}
+    )
+    (joint / "recipe.json").write_text(json.dumps(recipe))
+    info = {"pair": [1, 4], "selected_rate": 0.1, "freeze_head": False}
+    (transferred / "summary.json").write_text(json.dumps(info))
+    controls = []
+    for seed in recipe["seeds"]:
+        run = torch.load(output / str(seed) / "fresh.pt", weights_only=True)
+        controls.append(run["logits"]["lora"])
+        run["logits"] = {"joint_scalar": torch.eye(2)}
+        (joint / str(seed)).mkdir()
+        torch.save(run, joint / str(seed) / "fresh.pt")
+    transfer_scores = torch.eye(2).flip(0).repeat(2, 1, 1)
+    run.update(
+        logits={"lora": torch.stack(controls), "transfer": transfer_scores}, seeds=recipe["seeds"]
+    )
+    path = transferred / "predictions.pt"
+    torch.save(run, path)
+    kwargs = {"joint_scalar": joint, "transfer": transferred}
+    result = assess.assess(*runs, None, **kwargs)
+    assert result["fresh_joint_scalar_exploratory"]["mean"]["delta"]["accuracy"] == 0.5
+    direct = result["fresh_joint_minus_transfer_exploratory"]
+    assert direct["mean"]["delta"]["accuracy"] == 1
+    assert direct["paired_accuracy_delta_ci95"] == [1, 1]
+    torch.save(dict(run, seeds=[42, 41]), path)
+    with pytest.raises(ValueError, match="seed order"):
+        assess.assess(*runs, None, **kwargs)
+    run["logits"]["lora"][0] *= 2
+    torch.save(run, path)
+    with pytest.raises(ValueError, match="transfer control"):
+        assess.assess(*runs, None, **kwargs)

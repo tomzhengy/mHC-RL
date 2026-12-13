@@ -9,8 +9,10 @@ from torch.nn.utils.parametrize import (
 )
 
 from .all_layers import AllLayerClassifier
+from .suffix_bias import PairShift
 
 _FIELDS = {"mix_bias": "base", "post_scale": "scale"}
+FLASH_PAIR = (1, 4)
 
 
 class _SliceDelta(nn.Module):
@@ -32,12 +34,17 @@ def _sites(model):
 
 @torch.no_grad()
 def configure(
-    model: AllLayerClassifier, mode: str, depth: int | None = None
+    model: AllLayerClassifier,
+    mode: str,
+    depth: int | None = None,
+    *,
+    pair: tuple[int, int] | None = None,
 ) -> dict[str, list[nn.Parameter]]:
     """reset mhc to the pretrained values and enable only the requested deltas."""
     modes = {
         "lora": (),
         "last_bias": ("mix_bias",),
+        "joint_scalar": ("shift",),
         "mix_bias": ("mix_bias",),
         "post_scale": ("post_scale",),
         "both": ("mix_bias", "post_scale"),
@@ -49,6 +56,12 @@ def configure(
         depth = count
     if type(depth) is not int or not 1 <= depth <= count:
         raise ValueError(f"depth must be between 1 and {count}")
+
+    if mode == "joint_scalar":
+        last = model.layers[-1].ffn_hc
+        mixer = PairShift(last.hc_mult, FLASH_PAIR if pair is None else pair).to(last.base)
+    elif pair is not None:
+        raise ValueError("a stream pair is only valid for joint_scalar")
 
     groups = {key: [] for key in modes[mode]}
     for i, side, hc in _sites(model):
@@ -70,14 +83,23 @@ def configure(
             update = _SliceDelta(getattr(hc, field), start, stop)
             register_parametrization(hc, field, update)
             groups[key].append(update.delta)
+    if mode == "joint_scalar":
+        register_parametrization(last, "base", mixer)
+        groups["shift"].append(mixer.shift)
     return groups
 
 
 def extras(model: AllLayerClassifier) -> dict[str, nn.Parameter]:
     """return the active deltas separately from the existing classifier and lora snapshot."""
-    return {
-        f"layers.{i}.{side}.{key}": getattr(hc.parametrizations, field)[0].delta
-        for i, side, hc in _sites(model)
-        for key, field in _FIELDS.items()
-        if is_parametrized(hc, field)
-    }
+    params = {}
+    for i, side, hc in _sites(model):
+        for key, field in _FIELDS.items():
+            if not is_parametrized(hc, field):
+                continue
+            update = getattr(hc.parametrizations, field)[0]
+            prefix = f"layers.{i}.{side}"
+            if isinstance(update, PairShift):
+                params[prefix + ".shift"] = update.shift
+            else:
+                params[f"{prefix}.{key}"] = update.delta
+    return params
