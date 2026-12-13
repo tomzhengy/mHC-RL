@@ -119,3 +119,51 @@ def test_reject_overlap_before_preparing_features(tiny, tmp_path):
     with pytest.raises(ValueError, match="disjoint"):
         task_joint.run_task(model, "sst2", data, tmp_path / "overlap")
     assert not (tmp_path / "overlap").exists()
+
+
+@pytest.mark.parametrize("smoke", [True, False])
+def test_routing_controls_restore_same_starts_and_freeze_shift(tiny, tmp_path, monkeypatch, smoke):
+    model, data = tiny
+    regular = tmp_path / "regular"
+    expanded = tmp_path / "expanded"
+    task_joint.run_task(model, "emotion", data, regular, smoke=smoke)
+    initial = []
+    train = lowdim._fit
+
+    def record(models, *args, **kwargs):
+        initial.append([lowdim._snapshot(m) for m in models])
+        return train(models, *args, **kwargs)
+
+    monkeypatch.setattr(lowdim, "_fit", record)
+    task_joint.run_task(model, "emotion", data, expanded, smoke=smoke, routing_controls=True)
+    scores = lowdim._load(expanded / "predictions.pt")
+    meta = json.loads((expanded / "training.json").read_text())
+    assert meta["first_batch_parity_arms"] == ["lora", "joint", "joint04"]
+    assert meta["routing_controls"]["joint04"]["rates"]["shift"] == 0.4
+    assert meta["routing_controls"]["fixed6"]["frozen_shift"] == 6
+    assert set(scores["logits"]) == {"joint", "lora", "transfer", "joint04", "fixed6"}
+    for arm, expected in lowdim._load(regular / "predictions.pt")["logits"].items():
+        assert torch.equal(scores["logits"][arm], expected)
+    (key,) = extras(model)
+    assert len(initial) == 4
+    for i, seed in enumerate(scores["seeds"]):
+        for j, states in enumerate(initial):
+            assert states[i][key].item() == (6 if j == 3 else 0)
+            for name, tensor in states[i].items():
+                if name != key:
+                    assert torch.equal(tensor, initial[0][i][name])
+        run = meta["runs"][str(seed)]
+        assert run["joint04"]["steps"][0]["shift"] == pytest.approx(
+            4 * run["joint"]["steps"][0]["shift"]
+        )
+        assert run["fixed6"]["trainable"] == run["lora"]["trainable"]
+        assert run["fixed6"]["shift"] == 6
+        assert all("shift" not in s["grad_norms"] for s in run["fixed6"]["steps"])
+        for arm in ("joint04", "fixed6"):
+            ckpt = lowdim._load(expanded / f"{seed}-{arm}.pt")
+            assert ckpt["condition"] == arm and ckpt["snapshot"][key].item() == run[arm]["shift"]
+            lowdim.restore(model, ckpt)
+            ix = scores["indices"]
+            with torch.no_grad():
+                logits = model.eval()(data[0][ix], data[1][ix])
+            assert torch.equal(logits, scores["logits"][arm][i])

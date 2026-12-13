@@ -20,6 +20,9 @@ from .offload import load_backbone
 TASKS = ("sst2", "trec", "agnews", "emotion", "snli")
 SEEDS = (41, 42, 43)
 GRAD_TOLERANCE = {"atol": 1e-7, "rtol": 1e-5}
+ROUTING_CONTROLS = ("joint04", "fixed6")
+FAST_RATES = {**lowdim.SCALAR_RATES, "shift": 0.4}
+FIXED_SHIFT = 6.0
 
 
 def _partition(data, smoke):
@@ -130,7 +133,7 @@ def _first_batch_hooks(stack, models, reference, control):
             install((i, name), p.register_post_accumulate_grad_hook)
 
 
-def _train(models, fit, heads, output, records, smoke, task):
+def _train(models, fit, heads, output, records, smoke, task, routing_controls=False):
     seeds = list(heads)
     initial = []
     for m, seed in zip(models, seeds, strict=True):
@@ -147,21 +150,29 @@ def _train(models, fit, heads, output, records, smoke, task):
         "task": task,
     }
     reference = {}
-    for arm in ("lora", "joint"):
+    additional = ROUTING_CONTROLS if routing_controls else ()
+    for arm in ("lora", "joint", *additional):
         control = arm == "lora"
+        fixed = arm == "fixed6"
         for m, snapshot in zip(models, initial, strict=True):
             lowdim.restore(m, dict(common, arm="joint_scalar", snapshot=snapshot))
+            if fixed:
+                (shift,) = extras(m).values()
+                shift.requires_grad_(False).fill_(FIXED_SHIFT)
         with ExitStack() as stack:
-            _first_batch_hooks(stack, models, reference, control)
+            # both learned shifts start at zero. a fixed nonzero shift changes the first logits.
+            check = reference if control else reference.copy()
+            if not fixed:
+                _first_batch_hooks(stack, models, check, control)
             _, history = lowdim._fit(
                 models,
                 seeds,
                 fit,
                 steps=1 if smoke else None,
-                controls=control,
-                rates=lowdim.SCALAR_RATES,
+                controls=control or fixed,
+                rates=FAST_RATES if arm == "joint04" else lowdim.SCALAR_RATES,
             )
-        if not control and reference:
+        if not (control or fixed) and check:
             raise ValueError("missing first-batch gradient or logits")
         for m, seed, steps in zip(models, seeds, history, strict=True):
             snapshot = lowdim._snapshot(m)
@@ -175,6 +186,8 @@ def _train(models, fit, heads, output, records, smoke, task):
             if sites != 3 * len(m.layers) or (shift == 0) != control:
                 raise ValueError("incomplete lora updates or unexpected scalar")
             counts = {k: sum(p.numel() for p in v) for k, v in lowdim._groups(m).items()}
+            if fixed and (shift != FIXED_SHIFT or "shift" in counts):
+                raise ValueError("expected the scalar to remain frozen at +6")
             records[seed][arm] = {
                 "steps": steps,
                 "shift": shift,
@@ -193,11 +206,12 @@ def _train(models, fit, heads, output, records, smoke, task):
 
 
 @torch.no_grad()
-def _evaluate(models, data, test, sources, output):
+def _evaluate(models, data, test, sources, output, routing_controls=False):
     ids, mask, y = data[:3]
     seeds = list(sources)
     logits = {}
-    for arm in ("joint", "lora", "transfer"):
+    additional = ROUTING_CONTROLS if routing_controls else ()
+    for arm in ("joint", "lora", "transfer", *additional):
         for model, seed in zip(models, seeds, strict=True):
             if arm == "transfer":
                 # transplant only the source shift. retain the fitted lora and classifier.
@@ -213,14 +227,16 @@ def _evaluate(models, data, test, sources, output):
     return {"seeds": seeds, "indices": test, "labels": y[test], "logits": logits}
 
 
-def run_task(model, task, data, output, *, smoke=False, resident_layers=None):
+def run_task(
+    model, task, data, output, *, smoke=False, resident_layers=None, routing_controls=False
+):
     fit, test = _partition(data, smoke)
     seeds = SEEDS[:1] if smoke else SEEDS
     output.mkdir(exist_ok=False, parents=True)
     heads, sources, records, replay = _prepare(model, fit, seeds, output, smoke)
     models = parallel.replicate(model, len(seeds))
-    _train(models, fit, heads, output, records, smoke, task)
-    scores = _evaluate(models, data, test, sources, output)
+    _train(models, fit, heads, output, records, smoke, task, routing_controls)
+    scores = _evaluate(models, data, test, sources, output, routing_controls)
     digest = hashlib.sha256()
     for x in data[:3]:
         digest.update(x.numpy().tobytes())
@@ -260,6 +276,12 @@ def run_task(model, task, data, output, *, smoke=False, resident_layers=None):
         "replay": replay,
         "runs": records,
     }
+    if routing_controls:
+        metadata["routing_controls"] = {
+            "joint04": {"rates": FAST_RATES, "initial_shift": 0.0},
+            "fixed6": {"frozen_shift": FIXED_SHIFT},
+        }
+        metadata["first_batch_parity_arms"] = ["lora", "joint", "joint04"]
     lowdim._json(output / "training.json", metadata)
     lowdim._save(output / "predictions.pt", scores)
 
@@ -271,6 +293,11 @@ def main():
     parser.add_argument("--tasks", nargs="+", choices=TASKS, default=TASKS)
     parser.add_argument("--resident-layers", type=int, default=34)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--routing-controls",
+        action="store_true",
+        help="also train matched models with scalar learning rate 0.4 and a shift fixed at +6",
+    )
     args = parser.parse_args()
     if len(set(args.tasks)) != len(args.tasks):
         parser.error("expected distinct tasks")
@@ -291,6 +318,7 @@ def main():
             args.output / task,
             smoke=args.smoke,
             resident_layers=args.resident_layers,
+            routing_controls=args.routing_controls,
         )
         print(f"{task} peak GPU GiB {torch.cuda.max_memory_allocated() / 2**30:.2f}", flush=True)
 

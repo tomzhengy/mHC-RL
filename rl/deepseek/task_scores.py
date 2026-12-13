@@ -13,6 +13,9 @@ from .pair_sweep import _exact_p, _holm
 
 TASKS = ("sst2", "trec", "emotion", "agnews", "snli")
 ARMS = ("lora", "joint", "transfer")
+SUPPLEMENTARY = ("joint04", "fixed6")
+SUPPLEMENTARY_ARMS = ("lora", "joint", *SUPPLEMENTARY)
+SUPPLEMENTARY_PAIRS = ((2, 0), (3, 0), (2, 1), (3, 1), (2, 3))
 SEEDS = (41, 42, 43)
 MEASURES = ("accuracy", "nll")
 PAIRS = ((1, 0), (2, 0), (1, 2))
@@ -43,8 +46,13 @@ def read_task(root, name, data=None):
         if not torch.equal(labels, ordered):
             raise ValueError(f"reference label mismatch for {name}")
         fingerprint["reference_sha256"] = digest(source)
+    arms = ARMS
+    if name in TASKS and any(arm in logits for arm in SUPPLEMENTARY):
+        if not all(arm in logits for arm in SUPPLEMENTARY):
+            raise ValueError(f"{name} requires both supplementary arms joint04 and fixed6")
+        arms += SUPPLEMENTARY
     entries = []
-    for arm in ARMS:
+    for arm in arms:
         scores = logits[arm]
         if not isinstance(scores, torch.Tensor) or scores.dtype != torch.float32:
             raise ValueError(f"invalid scores for {name} {arm}")
@@ -95,7 +103,7 @@ def resample_weights(rng, draws, size):
 
 def item_draws(values, seed_weights, rng):
     draws = len(seed_weights)
-    fixed = np.empty((draws, len(ARMS), len(MEASURES)), dtype=np.float64)
+    fixed = np.empty((draws, *values.shape[2:]), dtype=np.float64)
     crossed = np.empty_like(fixed)
     for start in range(0, draws, 128):
         block = slice(start, min(start + 128, draws))
@@ -106,11 +114,11 @@ def item_draws(values, seed_weights, rng):
     return fixed, crossed
 
 
-def summary(estimates, draws):
+def summary(estimates, draws, arms=ARMS, pairs=PAIRS):
     means = estimates.mean(0)
     metrics = {
         arm: {name: float(means[j, m]) for m, name in enumerate(MEASURES)}
-        for j, arm in enumerate(ARMS)
+        for j, arm in enumerate(arms)
     }
     per_seed = []
     for seed, row in zip(SEEDS, estimates, strict=True):
@@ -119,13 +127,13 @@ def summary(estimates, draws):
                 "seed": seed,
                 **{
                     arm: {name: float(row[j, m]) for m, name in enumerate(MEASURES)}
-                    for j, arm in enumerate(ARMS)
+                    for j, arm in enumerate(arms)
                 },
             }
         )
     deltas = {}
-    for a, b in PAIRS:
-        key = ARMS[a] + "_minus_" + ARMS[b]
+    for a, b in pairs:
+        key = arms[a] + "_minus_" + arms[b]
         deltas[key] = {}
         for i, name in enumerate(MEASURES):
             diff = estimates[:, a, i] - estimates[:, b, i]
@@ -141,46 +149,51 @@ def summary(estimates, draws):
     return {"metrics": metrics, "by_seed": per_seed, "contrasts": deltas}
 
 
-def task_report(values, info, seed_weights, rng):
+def task_report(values, info, seed_weights, rng, arms=ARMS, pairs=PAIRS):
     estimates = values.mean(0)
     fixed, crossed = item_draws(values, seed_weights, rng)
     draws = {"requests": fixed, "requests_seeds": crossed}
-    stats = summary(estimates, draws)
-    for a, b in PAIRS:
-        key = ARMS[a] + "_minus_" + ARMS[b]
+    stats = summary(estimates, draws, arms, pairs)
+    for a, b in pairs:
+        key = arms[a] + "_minus_" + arms[b]
         diff = (values[:, :, a, 0] - values[:, :, b, 0]).astype(np.int64)
         d = stats["contrasts"][key]["accuracy"]
         d["wins_by_seed"] = (diff > 0).sum(0).tolist()
         d["losses_by_seed"] = (diff < 0).sum(0).tolist()
-        if (a, b) == (1, 0):
+        if "transfer" not in (arms[a], arms[b]):
             weights = diff.sum(1)
             d["nonzero_requests"] = int((weights != 0).sum())
             d["exact_p"] = sign_p(weights)
     return {**info, **stats}, estimates, draws
 
 
-def analyze(root, draws=20000, rng_seed=20261213, data=None):
-    if draws < 1000:
-        raise ValueError("at least 1000 draws required")
-    source = np.random.SeedSequence(rng_seed).spawn(len(TASKS) + 3)
-    seed_weights = resample_weights(np.random.default_rng(source[0]), draws, len(SEEDS))
-    task_weights = resample_weights(np.random.default_rng(source[1]), draws, len(TASKS))
+def _panel(records, source, seed_weights, task_weights, arms, pairs):
+    indices = [(ARMS + SUPPLEMENTARY).index(arm) for arm in arms]
     tasks, estimates, samples = {}, [], []
-    for i, name in enumerate(TASKS):
-        values, info = read_task(root, name, data)
+    tests = {}
+    for i, (name, (values, info)) in enumerate(records.items()):
+        # recreating the generator pairs each supplementary bootstrap with the primary one.
         row, score, dist = task_report(
-            values, info, seed_weights, np.random.default_rng(source[i + 2])
+            values.take(indices, axis=2),
+            info,
+            seed_weights,
+            np.random.default_rng(source[i + 2]),
+            arms,
+            pairs,
         )
         tasks[name] = row
         estimates.append(score)
         samples.append(dist)
+        for key, contrast in row["contrasts"].items():
+            if "exact_p" in contrast["accuracy"]:
+                tests.setdefault(key, []).append(contrast["accuracy"])
 
-    def primary(row):
-        return row["contrasts"]["joint_minus_lora"]["accuracy"]
-
-    adjusted = holm({k: primary(v)["exact_p"] for k, v in tasks.items()})
-    for name, value in adjusted.items():
-        primary(tasks[name])["holm_p"] = value
+    for family in tests.values():
+        _holm(family)
+    if len(tests) > 1:
+        pooled = [test for family in tests.values() for test in family]
+        for i, value in holm({i: test["exact_p"] for i, test in enumerate(pooled)}).items():
+            pooled[i]["holm_all_25_p"] = value
     all_draws = {k: np.stack([d[k] for d in samples]) for k in samples[0]}
     combined = {k: v.mean(0) for k, v in all_draws.items()}
     combined["requests_seeds_tasks"] = np.einsum(
@@ -190,7 +203,21 @@ def analyze(root, draws=20000, rng_seed=20261213, data=None):
     # all possible resamples of five tasks, retaining their full data and seeds.
     task_orders = np.array(list(product(range(len(TASKS)), repeat=len(TASKS))))
     combined["tasks_only"] = task_means[task_orders].mean(1)
-    overall = summary(np.stack(estimates).mean(0), combined)
+    overall = summary(np.stack(estimates).mean(0), combined, arms, pairs)
+    return {"overall": overall, "tasks": tasks}
+
+
+def analyze(root, draws=20000, rng_seed=20261213, data=None):
+    if draws < 1000:
+        raise ValueError("at least 1000 draws required")
+    source = np.random.SeedSequence(rng_seed).spawn(len(TASKS) + 3)
+    seed_weights = resample_weights(np.random.default_rng(source[0]), draws, len(SEEDS))
+    task_weights = resample_weights(np.random.default_rng(source[1]), draws, len(TASKS))
+    records = {name: read_task(root, name, data) for name in TASKS}
+    widths = {values.shape[2] for values, _ in records.values()}
+    if len(widths) != 1:
+        raise ValueError("supplementary arms must be present on all five tasks or none")
+    primary = _panel(records, source, seed_weights, task_weights, ARMS, PAIRS)
     result = {
         "method": {
             "tasks": list(TASKS),
@@ -207,10 +234,21 @@ def analyze(root, draws=20000, rng_seed=20261213, data=None):
             else "no external label file supplied",
             "score_sha256": digest(Path(__file__)),
         },
-        "primary": primary(overall),
-        "overall": overall,
-        "tasks": tasks,
+        "primary": primary["overall"]["contrasts"]["joint_minus_lora"]["accuracy"],
+        **primary,
     }
+    if widths != {len(ARMS)}:
+        result["supplementary"] = {
+            "method": "Exploratory comparisons using the same paired intervals and exact tests. Holm adjustment across five tasks per accuracy contrast (holm_p) and separately across all 25 supplementary accuracy tests (holm_all_25_p).",
+            **_panel(
+                records,
+                source,
+                seed_weights,
+                task_weights,
+                SUPPLEMENTARY_ARMS,
+                SUPPLEMENTARY_PAIRS,
+            ),
+        }
     if (root / "banking77" / "predictions.pt").exists():
         values, info = read_task(root, "banking77")
         result["banking77"] = task_report(
