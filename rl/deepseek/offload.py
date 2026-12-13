@@ -2,6 +2,7 @@
 
 import os
 import warnings
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -36,6 +37,7 @@ class _FrozenExperts(nn.Module):
     def __init__(self, native, shard, prefix, *, storage: torch.device, pin: bool):
         super().__init__()
         self.native = native
+        self._cache = None
         for name in ("gate_up_proj", "down_proj"):
             count, rows, cols = getattr(native, name).shape
             # functional_call supplies these frozen weights without retaining any bf16 stack.
@@ -71,12 +73,23 @@ class _FrozenExperts(nn.Module):
             read(f"{i}.w3", up, up_scale)
             read(f"{i}.w2", self.down_proj[i], self.down_proj_scale[i])
 
+    @contextmanager
+    def shared_weights(self):
+        """share the same bf16 tensors across replicas for one layer call."""
+        if self._cache is not None:
+            raise RuntimeError("expert weights are already shared")
+        self._cache = {}
+        try:
+            yield
+        finally:
+            self._cache = None
+
     def forward(self, hidden_states, top_k_index, top_k_weights):
-        device = hidden_states.device
-        params = {
-            "gate_up_proj": _unpack(self.gate_up_proj, self.gate_up_proj_scale, device),
-            "down_proj": _unpack(self.down_proj, self.down_proj_scale, device),
-        }
+        params = self._cache if self._cache is not None else {}
+        if not params:
+            device = hidden_states.device
+            params["gate_up_proj"] = _unpack(self.gate_up_proj, self.gate_up_proj_scale, device)
+            params["down_proj"] = _unpack(self.down_proj, self.down_proj_scale, device)
         return functional_call(self.native, params, (hidden_states, top_k_index, top_k_weights))
 
 

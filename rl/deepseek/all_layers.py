@@ -100,7 +100,7 @@ class AllLayerClassifier(nn.Module):
             param.copy_(snapshot[name])
             param.grad = None
 
-    def forward(self, ids: Tensor, mask: Tensor) -> Tensor:
+    def _prepare(self, ids: Tensor, mask: Tensor):
         device = self.embedding_weight.device
         ids, mask = ids.to(device), mask.to(device, dtype=torch.long)
         if ids.ndim != 2 or ids.shape != mask.shape or not ids.numel():
@@ -134,6 +134,15 @@ class AllLayerClassifier(nn.Module):
             "cache": None,
         }
         hidden = x.unsqueeze(2).expand(-1, -1, self.cfg.hc_mult, -1).contiguous()
+        return hidden, kwargs, lengths
+
+    def _finish(self, hidden: Tensor, lengths: Tensor) -> Tensor:
+        last = hidden[torch.arange(len(lengths), device=hidden.device), lengths - 1]
+        features = self.norm(self.head(last.unsqueeze(1)))[:, 0]
+        return self.classifier(features.float())
+
+    def forward(self, ids: Tensor, mask: Tensor) -> Tensor:
+        hidden, kwargs, lengths = self._prepare(ids, mask)
         recompute = self.training and self.checkpointed and torch.is_grad_enabled()
         if recompute:
             # reentrant checkpointing needs a differentiable input despite the frozen embedding.
@@ -143,6 +152,4 @@ class AllLayerClassifier(nn.Module):
                 hidden = checkpoint(partial(layer, **kwargs), hidden, use_reentrant=True)
             else:
                 hidden = layer(hidden, **kwargs)
-        last = hidden[torch.arange(len(ids), device=device), lengths - 1]
-        features = self.norm(self.head(last.unsqueeze(1)))[:, 0]
-        return self.classifier(features.float())
+        return self._finish(hidden, lengths)
