@@ -34,3 +34,38 @@ def test_fit_leaves_pre_post_and_projection_fixed(tmp_path):
             scores = suffix_bias._score(model, cache, val)
             loss = torch.nn.functional.cross_entropy(scores, labels[val]).item()
             assert loss == state["val_nll"]
+
+
+def test_one_scalar_controls_both_directions_and_keeps_gates_fixed():
+    import pytest
+
+    for invalid in [(0, 1), (1, 1), (3, 2), (1, 5)]:
+        with pytest.raises(ValueError):
+            suffix_bias.PairShift(4, invalid)
+    update = suffix_bias.PairShift(4, (1, 4))
+    base = torch.randn(24)
+    torch.testing.assert_close(update(base), base, atol=0, rtol=0)
+    with torch.no_grad():
+        update.shift.fill_(2.0)
+    expected = base.clone()
+    expected[[8, 23]] -= 2
+    expected[[11, 20]] += 2
+    torch.testing.assert_close(update(base), expected, atol=0, rtol=0)
+
+
+def test_frozen_classifier_fits_exactly_one_scalar():
+    cache, _, _ = _native()
+    weights = {k: v for k, v in cache.items() if k not in ("streams", "branch", "features")}
+    head = torch.nn.Linear(12, 3).state_dict()
+    model, groups = suffix_bias._classifier(weights, head, 0.1, (1, 4), True)
+    assert sum(p.numel() for p in model.parameters() if p.requires_grad) == 1
+    assert len(groups) == 1 and len(groups[0]["params"]) == 1
+    labels = torch.arange(24) % 3
+    splits = {"train": torch.arange(12), "val": torch.arange(12, 18)}
+    fitted, _ = suffix_bias.fit_grid(weights, {41: head}, cache, labels, splits, (1, 4), True)
+    for arms in fitted.values():
+        torch.testing.assert_close(arms[41]["classifier"], head, atol=0, rtol=0)
+    torch.testing.assert_close(fitted["control"][41]["weights"], weights, atol=0, rtol=0)
+    state = fitted["bias"][41]
+    assert state["pair"] == [1, 4] and state["shift"] != 0
+    assert (state["weights"]["hc_base"] != weights["hc_base"]).sum() == 4
