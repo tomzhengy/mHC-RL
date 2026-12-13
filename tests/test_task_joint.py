@@ -40,8 +40,8 @@ def test_paired_native_predictions_and_holdout_isolation(tiny, tmp_path, monkeyp
     train = torch.arange(8) if smoke else splits["train"]
     test = torch.arange(12, 16) if smoke else splits["test"]
     assert seen[0] == (False, set(range(12 if smoke else 32)))
-    assert seen[1:-2] == [(True, set(train.tolist()))] * (2 if smoke else 4)
-    assert seen[-2:] == [(False, set(test.tolist()))] * 2
+    assert seen[1:-3] == [(True, set(train.tolist()))] * (2 if smoke else 4)
+    assert seen[-3:] == [(False, set(test.tolist()))] * 3
     scores = lowdim._load(folder / "predictions.pt")
     seeds = [41] if smoke else [41, 42, 43]
     assert scores["seeds"] == seeds
@@ -49,6 +49,7 @@ def test_paired_native_predictions_and_holdout_isolation(tiny, tmp_path, monkeyp
     assert torch.equal(scores["indices"], test)
     assert set(scores["logits"]) == {"joint", "lora", "transfer"}
     meta = json.loads((folder / "training.json").read_text())
+    assert meta["evaluation"] == "native"
     assert meta["first_batch_parity"] and meta["warm_epochs"] == (2 if smoke else 60)
     if not smoke:
         values, _ = task_scores.read_task(tmp_path, "sst2")

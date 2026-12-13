@@ -193,49 +193,23 @@ def _train(models, fit, heads, output, records, smoke, task):
 
 
 @torch.no_grad()
-def _replay(model, cache):
-    # a post-hoc scalar leaves the final pre-gates and expert outputs unchanged.
-    device = model.embedding_weight.device
-    scores = []
-    for streams, branch in zip(
-        cache["streams"].split(128), cache["branch"].split(128), strict=True
-    ):
-        residual = streams[:, None].to(device)
-        post, comb, _ = model.layers[-1].ffn_hc(residual)
-        mixed = post.to(residual.dtype).unsqueeze(-1) * branch[:, None, None].to(device)
-        mixed += comb.to(residual.dtype).transpose(-1, -2) @ residual
-        features = model.norm(model.head(mixed))[:, 0]
-        scores.append(model.classifier(features.float()).cpu())
-    return torch.cat(scores)
-
-
-@torch.no_grad()
-def _evaluate(models, data, test, sources, output, records):
+def _evaluate(models, data, test, sources, output):
     ids, mask, y = data[:3]
     seeds = list(sources)
     logits = {}
-    for arm in ("joint", "lora"):
-        for m, seed in zip(models, seeds, strict=True):
-            lowdim.restore(m, lowdim._load(output / f"{seed}-{arm}.pt"))
-        scores, caches = lowdim._score(models, ids[test], mask[test], capture=arm == "lora")
+    for arm in ("joint", "lora", "transfer"):
+        for model, seed in zip(models, seeds, strict=True):
+            if arm == "transfer":
+                # transplant only the source shift. retain the fitted lora and classifier.
+                saved = lowdim._load(output / f"{seed}-lora.pt")
+                (key,) = extras(model)
+                saved["snapshot"][key] = torch.tensor(sources[seed], dtype=torch.float32)
+                saved.update(arm="joint_scalar", condition="transfer")
+                lowdim._save(output / f"{seed}-transfer.pt", saved)
+            lowdim.restore(model, lowdim._load(output / f"{seed}-{arm}.pt"))
+        # identical full-depth inference for each arm avoids suffix replay rounding effects.
+        scores, _ = lowdim._score(models, ids[test], mask[test])
         logits[arm] = torch.stack(scores)
-    transfers = []
-    for m, seed, ref, cache in zip(models, seeds, scores, caches, strict=True):
-        delta = (_replay(m, cache) - ref).norm(dim=1)
-        relative = delta / ref.norm(dim=1).clamp_min(1e-6)
-        if not (relative <= 0.02).all():
-            raise ValueError("control suffix replay failed")
-        records[seed]["replay_max_relative_error"] = relative.max().item()
-        saved = lowdim._load(output / f"{seed}-lora.pt")
-        (key,) = extras(m)
-        saved["snapshot"][key] = torch.tensor(sources[seed], dtype=torch.float32)
-        saved.update(arm="joint_scalar", condition="transfer")
-        lowdim._save(output / f"{seed}-transfer.pt", saved)
-        lowdim.restore(m, saved)
-        transfers.append(_replay(m, cache))
-    logits["transfer"] = torch.stack(transfers)
-    if not torch.isfinite(logits["transfer"]).all():
-        raise FloatingPointError("nonfinite transfer logits")
     return {"seeds": seeds, "indices": test, "labels": y[test], "logits": logits}
 
 
@@ -246,7 +220,7 @@ def run_task(model, task, data, output, *, smoke=False, resident_layers=None):
     heads, sources, records, replay = _prepare(model, fit, seeds, output, smoke)
     models = parallel.replicate(model, len(seeds))
     _train(models, fit, heads, output, records, smoke, task)
-    scores = _evaluate(models, data, test, sources, output, records)
+    scores = _evaluate(models, data, test, sources, output)
     digest = hashlib.sha256()
     for x in data[:3]:
         digest.update(x.numpy().tobytes())
@@ -281,6 +255,7 @@ def run_task(model, task, data, output, *, smoke=False, resident_layers=None):
         "weight_decay": 0,
         "group_clip_norm": 1,
         "first_batch_parity": True,
+        "evaluation": "native",
         "first_gradient_tolerance": GRAD_TOLERANCE,
         "replay": replay,
         "runs": records,
