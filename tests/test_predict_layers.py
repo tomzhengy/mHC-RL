@@ -12,7 +12,7 @@ from rl.deepseek.offload import load_backbone
 from tests.test_offload import _stage
 
 
-@pytest.mark.parametrize("arm", ["lora", "joint", "both", "last_bias"])
+@pytest.mark.parametrize("arm", ["lora", "joint", "both", "last_bias", "joint_scalar"])
 def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
     reference = _stage(tmp_path, monkeypatch)
     words = ["[pad]", "[bos]", "[unk]", "refund", "lost", "card", "Intent", ":"]
@@ -32,14 +32,17 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
         classes=len(classes),
     ).eval()
     model.set_mhc(arm == "joint")
-    if arm in ("both", "last_bias"):
+    constrained = arm in ("both", "last_bias", "joint_scalar")
+    if constrained:
         lowdim.configure(model, arm)
     texts = ["refund", "lost card"]
     ids, mask = banking.pad(tok, banking.encode(tok, texts))
     with torch.no_grad():
         for name, param in model.named_parameters():
-            if param.requires_grad and name.endswith((".rows", ".lora_b", ".delta")):
+            if param.requires_grad and name.endswith((".rows", ".lora_b", ".delta", ".shift")):
                 param.add_(0.01 * torch.randn_like(param))
+        if arm == "joint_scalar":
+            model.layers[-1].ffn_hc.parametrizations.base[0].shift.fill_(4.0)
         # make each input its own nearest-centroid target to check ordering and class mapping.
         features = []
         with model.classifier.register_forward_pre_hook(lambda _, x: features.append(x[0])):
@@ -52,9 +55,8 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
     file = tmp_path / "adapter.pt"
     torch.save(
         {
-            "snapshot": lowdim._snapshot(model)
-            if arm in ("both", "last_bias")
-            else model.snapshot(),
+            "snapshot": lowdim._snapshot(model) if constrained else model.snapshot(),
+            **({"pair": [1, 4]} if arm == "joint_scalar" else {}),
             "classes": classes,
             "arm": arm,
             "seed": 41,

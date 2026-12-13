@@ -16,14 +16,15 @@ from transformers import AutoTokenizer
 
 from . import banking, paired, parallel, stream
 from .all_layers import AllLayerClassifier
-from .constrained import configure, extras
+from .constrained import FLASH_PAIR, configure, extras
 from .offload import load_backbone
+from .suffix_bias import PairShift
 from .tune import _metrics
 
-RATES = {"lora": 5e-5, "classifier": 1e-4, "mix_bias": 1e-3, "post_scale": 1e-4}
-
-
-LAST_RATES = {"lora": RATES["lora"], "classifier": RATES["classifier"], "mix_bias": 0.1}
+_SHARED_RATES = {"lora": 5e-5, "classifier": 1e-4}
+RATES = {**_SHARED_RATES, "mix_bias": 1e-3, "post_scale": 1e-4}
+LAST_RATES = {**_SHARED_RATES, "mix_bias": 0.1}
+SCALAR_RATES = {**_SHARED_RATES, "shift": 0.1}
 
 
 def _save(path, data):
@@ -58,8 +59,20 @@ def restore(model, checkpoint):
         "lora",
         "both",
         "last_bias",
+        "joint_scalar",
     ):
         raise ValueError("expected a matched lora or constrained checkpoint")
+    if checkpoint["arm"] == "joint_scalar":
+        last = model.layers[-1].ffn_hc
+        update = getattr(last.parametrizations, "base", (None,))[0]
+        if (
+            checkpoint.get("pair") != list(FLASH_PAIR)
+            or not isinstance(update, PairShift)
+            or not torch.equal(
+                update.direction.cpu(), PairShift(last.hc_mult, FLASH_PAIR).direction
+            )
+        ):
+            raise ValueError("mismatched joint scalar stream pair")
     params = _adapters(model)
     delta = extras(model)
     if checkpoint["arm"] != "lora":
@@ -137,6 +150,8 @@ def _fit(models, seeds, data, *, steps=None, controls=False, rates=RATES):
                     ).item()
                 opt.step()
                 h.append({"epoch": epoch, "step": step, "loss": loss, "grad_norms": norms})
+                if "shift" in g:
+                    h[-1]["shift"] = g["shift"][0].item()
             print(
                 f"{'probe' if controls else 'fit'} epoch {epoch} batch {step} {losses.tolist()} {time.monotonic() - start:.2f}s",
                 flush=True,
@@ -244,10 +259,21 @@ def _check_reference(path, data, digest, seeds):
     return controls, expected
 
 
-def run(model, data, fresh, heads, controls, output, *, smoke=False, last_bias=False):
+def run(
+    model, data, fresh, heads, controls, output, *, smoke=False, last_bias=False, joint_scalar=False
+):
     names = data[-1]
     seeds = list(heads)
-    arm = "last_bias" if last_bias else "both"
+    if last_bias and joint_scalar:
+        raise ValueError("choose one final ffn intervention")
+    arm, rates = "both", RATES
+    if last_bias:
+        arm, rates = "last_bias", LAST_RATES
+    if joint_scalar:
+        arm, rates = "joint_scalar", SCALAR_RATES
+    metadata = {"arm": arm, "revision": stream.REVISION}
+    if joint_scalar:
+        metadata["pair"] = list(FLASH_PAIR)
     configure(model, arm)
     models = parallel.replicate(model, len(seeds))
     for m, seed in zip(models, seeds, strict=True):
@@ -263,38 +289,36 @@ def run(model, data, fresh, heads, controls, output, *, smoke=False, last_bias=F
             for measured, target in zip(probe, ref, strict=True):
                 for key in ("loss", "grad_norms"):
                     torch.testing.assert_close(measured[key], target[key], rtol=1e-5, atol=1e-7)
-        restore(m, {"snapshot": snap, "arm": arm, "revision": stream.REVISION})
+        restore(m, {"snapshot": snap, **metadata})
     print("matched control probe, starting fresh optimizers", flush=True)
-    first, history = _fit(
-        models, seeds, data, steps=2 if smoke else None, rates=LAST_RATES if last_bias else RATES
-    )
+    first, history = _fit(models, seeds, data, steps=2 if smoke else None, rates=rates)
     torch.testing.assert_close(first, baseline, atol=0, rtol=0)
     for seed, m, steps, probe in zip(seeds, models, history, probes, strict=True):
         folder = output / str(seed)
         folder.mkdir()
         snapshot = _snapshot(m)
         counts = {group: sum(x.numel() for x in params) for group, params in _groups(m).items()}
+        keys = ("lora_b", "shift") if joint_scalar else ("lora_b", "mix_bias", "post_scale")
         updates = {
             key: sum(bool(x.count_nonzero()) for k, x in snapshot.items() if k.endswith("." + key))
-            for key in ("lora_b", "mix_bias", "post_scale")
+            for key in keys
         }
         n = len(m.layers)
-        post_sites = 0 if last_bias else 2 * n
-        min_mix_sites = 1 if last_bias else 2 * n - 1
-        if (
-            updates["lora_b"] != 3 * n
-            or updates["post_scale"] != post_sites
-            or updates["mix_bias"] < min_mix_sites
-        ):
+        if joint_scalar:
+            valid = counts["shift"] == updates["shift"] == 1
+        elif last_bias:
+            valid = updates["mix_bias"] == 1 and updates["post_scale"] == 0
+        else:
+            valid = updates["post_scale"] == 2 * n and updates["mix_bias"] >= 2 * n - 1
+        if updates["lora_b"] != 3 * n or not valid:
             raise ValueError(f"incomplete parameter updates: {updates}")
         print(f"{seed} trainable {counts}, changed sites {updates}", flush=True)
         _save(
             folder / f"{arm}.pt",
             {
-                "arm": arm,
+                **metadata,
                 "classes": names,
                 "seed": seed,
-                "revision": stream.REVISION,
                 "epoch": steps[-1]["epoch"],
                 "snapshot": snapshot,
             },
@@ -309,10 +333,10 @@ def run(model, data, fresh, heads, controls, output, *, smoke=False, last_bias=F
         rows = splits["val"][:128]
         fresh = (ids[rows], mask[rows], y[rows], rows)
     x, w, labels, indices = fresh
-    if last_bias:
+    if last_bias or joint_scalar:
         # reuse the prespecified lora control scores from the main paired experiment.
         for m, seed in zip(models, seeds, strict=True):
-            restore(m, _load(output / str(seed) / "last_bias.pt"))
+            restore(m, _load(output / str(seed) / f"{arm}.pt"))
         joint, _ = _score(models, x, w)
         for seed, b in zip(seeds, joint, strict=True):
             _save(
@@ -367,10 +391,16 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, default=[41, 42, 43])
     parser.add_argument("--resident-layers", type=int, default=34)
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument(
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument(
         "--last-bias",
         action="store_true",
         help="only add final ffn mixing biases to lora for a fresh holdout ablation",
+    )
+    choice.add_argument(
+        "--joint-scalar",
+        action="store_true",
+        help="jointly train lora and one zero-initialized final ffn shift on streams 1 and 4",
     )
     args = parser.parse_args()
     weights = Path(os.environ.get("DEEPSEEK_WEIGHTS", args.weights))
@@ -391,6 +421,8 @@ def main():
         recipe.update(smoke=True, epochs=1, max_steps=2)
     if args.last_bias:
         recipe.update(arm="last_bias", lr=LAST_RATES)
+    if args.joint_scalar:
+        recipe.update(arm="joint_scalar", pair=list(FLASH_PAIR), lr=SCALAR_RATES)
     recipe.update(resident_layers=args.resident_layers)
     args.output.mkdir(parents=True, exist_ok=False)
     _json(args.output / "recipe.json", recipe)
@@ -398,7 +430,15 @@ def main():
         *load_backbone(weights, "cuda", args.resident_layers), classes=len(data[-1])
     )
     run(
-        model, data, fresh, heads, controls, args.output, smoke=args.smoke, last_bias=args.last_bias
+        model,
+        data,
+        fresh,
+        heads,
+        controls,
+        args.output,
+        smoke=args.smoke,
+        last_bias=args.last_bias,
+        joint_scalar=args.joint_scalar,
     )
     print(f"peak GPU GiB {torch.cuda.max_memory_allocated() / 2**30:.2f}", flush=True)
 

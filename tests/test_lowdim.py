@@ -176,6 +176,58 @@ def test_last_ffn_joint_ablation(tmp_path, monkeypatch, tiny):
         assert torch.equal(model.eval()(fresh[0], fresh[1]), trained["logits"]["last_bias"])
 
 
+@pytest.mark.parametrize("smoke", [True, False])
+def test_joint_scalar_updates_one_parameter_and_replays(tmp_path, tiny, smoke):
+    model, _, data, fresh = tiny
+    seeds = [41] if smoke else [41, 42]
+    heads = {seed: deepcopy(model.classifier.state_dict()) for seed in seeds}
+    controls = [_serial_control(model, seed, data) for seed in seeds]
+    lowdim.run(
+        model,
+        data,
+        None if smoke else fresh,
+        heads,
+        controls,
+        tmp_path,
+        joint_scalar=True,
+        smoke=smoke,
+    )
+    key = "layers.2.ffn_hc.shift"
+    assert set(extras(model)) == {key}
+    ids, mask, labels, splits, _ = data
+    val = splits["val"]
+    x, w, y, indices = (ids[val], mask[val], labels[val], val) if smoke else fresh
+    for seed, (control, _) in zip(seeds, controls, strict=True):
+        folder = tmp_path / str(seed)
+        saved = lowdim._load(folder / "joint_scalar.pt")
+        assert saved["pair"] == [1, 4] and saved["epoch"] == (1 if smoke else 2)
+        assert set(saved["snapshot"]) == set(lowdim._adapters(model)) | {key}
+        log = json.loads((folder / "training.json").read_text())
+        assert set(log["trainable"]) == {"lora", "classifier", "shift"}
+        assert log["trainable"]["shift"] == 1
+        assert log["updated_sites"] == {"lora_b": 9, "shift": 1}
+        assert len(log["steps"]) == (2 if smoke else 4)
+        assert abs(log["steps"][0]["shift"]) == pytest.approx(0.1, abs=1e-4)
+        assert saved["snapshot"][key].item() == log["steps"][-1]["shift"]
+        assert log["steps"][0]["loss"] == log["probe"][0]["loss"]
+        for group in ("classifier", "lora"):
+            assert log["steps"][0]["grad_norms"][group] == log["probe"][0]["grad_norms"][group]
+        result = lowdim._load(folder / "fresh.pt")
+        assert torch.equal(result["labels"], y) and torch.equal(result["indices"], indices)
+        assert set(result["logits"]) == {"joint_scalar"}
+        with torch.no_grad():
+            configure(model, "joint_scalar", pair=(1, 3))
+            with pytest.raises(ValueError, match="stream pair"):
+                lowdim.restore(model, saved)
+            configure(model, "joint_scalar")
+            with pytest.raises(ValueError, match="stream pair"):
+                lowdim.restore(model, dict(saved, pair=[1, 3]))
+            lowdim.restore(model, saved)
+            assert torch.equal(model.eval()(x, w), result["logits"]["joint_scalar"])
+            lowdim.restore(model, control)
+            assert extras(model)[key].item() == 0
+
+
 def test_transferred_pair_replays_on_full_classifier(tiny):
     from rl.deepseek.suffix_bias import PairShift, transfer_shift
 
