@@ -174,3 +174,30 @@ def test_last_ffn_joint_ablation(tmp_path, monkeypatch, tiny):
     lowdim.restore(model, saved)
     with torch.no_grad():
         assert torch.equal(model.eval()(fresh[0], fresh[1]), trained["logits"]["last_bias"])
+
+
+def test_transferred_pair_replays_on_full_classifier(tiny):
+    from rl.deepseek.suffix_bias import PairShift, transfer_shift
+
+    model, _, data, _ = tiny
+    model.eval()
+    layer = model.layers[-1].ffn_hc
+    n = model.cfg.hc_mult
+    weights = {
+        "hc_fn": layer.fn.detach().clone(),
+        "hc_base": layer.base.detach().clone(),
+        "head_base": torch.zeros(n),
+    }
+    ref = {"arm": "lora", "revision": stream.REVISION, "snapshot": model.snapshot()}
+    delta = PairShift(n, (1, n)).direction * 6.0
+    trial = {"pair": [1, n], "shift": 6.0, "weights": {"hc_base": weights["hc_base"] + delta}}
+    packed = transfer_shift(ref, trial, weights)
+    with torch.no_grad():
+        layer.base.copy_(trial["weights"]["hc_base"])
+        expected = model(data[0][:4], data[1][:4])
+        layer.base.copy_(weights["hc_base"])
+        configure(model, "last_bias")
+        lowdim.restore(model, packed)
+        torch.testing.assert_close(model(data[0][:4], data[1][:4]), expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="reconstruct"):
+        transfer_shift(ref, dict(trial, shift=5.0), weights)

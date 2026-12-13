@@ -112,6 +112,29 @@ def fit_grid(weights, heads, cache, labels, splits, pair=None, freeze_head=False
     return {"control": trials[0.0], "bias": trials[best]}, losses
 
 
+def transfer_shift(ref, trial, weights):
+    """pack the exact scalar change with the original lora classifier for full inference."""
+    if ref["arm"] != "lora" or ref["revision"] != stream.REVISION:
+        raise ValueError("expected a pinned lora control")
+    old = ref["snapshot"]
+    last = max(int(k.split(".")[1]) for k in old if k.startswith("layers."))
+    prefix = f"layers.{last}.ffn_hc"
+    n = len(weights["head_base"])
+    if not torch.equal(old[prefix + ".parametrizations.fn.0.rows"], weights["hc_fn"][n:]):
+        raise ValueError("unexpected change to the last ffn projection")
+    shift = PairShift(n, trial["pair"]).direction * trial["shift"]
+    if not torch.equal(weights["hc_base"] + shift, trial["weights"]["hc_base"]):
+        raise ValueError("scalar shift does not reconstruct the evaluated mixing biases")
+    snapshot = {k: v for k, v in old.items() if not k.endswith(".parametrizations.fn.0.rows")}
+    snapshot[prefix + ".mix_bias"] = shift[2 * n :].clone()
+    return {
+        **ref,
+        "arm": "last_bias",
+        "snapshot": snapshot,
+        "transfer": {"pair": trial["pair"], "shift": trial["shift"]},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for k in ("features", "heads", "reference", "holdout", "output"):
@@ -172,6 +195,8 @@ def main():
             )
             if ref["arm"] != "lora" or ref["epoch"] != 2 or ref["revision"] != stream.REVISION:
                 raise ValueError("incompatible lora control")
+            if ref["seed"] != seed or ref["classes"] != names:
+                raise ValueError("mismatched lora seed or class order")
             classifier = {k: ref["snapshot"]["classifier." + k] for k in ("weight", "bias")}
             for arm, source in (("lora", "control"), ("transfer", "bias")):
                 model, _ = _classifier(selected[source][seed]["weights"], classifier, 0.0)
@@ -179,6 +204,9 @@ def main():
             diff = (paired_run["logits"]["lora"] - logits["lora"][-1]).norm(dim=1)
             if not (diff <= 0.02 * paired_run["logits"]["lora"].norm(dim=1)).all():
                 raise ValueError("lora replay failed")
+            if args.pair:
+                adapted = transfer_shift(ref, selected["bias"][seed], weights)
+                torch.save(adapted, args.output / f"transfer-{seed}.pt")
     scores = {k: torch.stack(v) for k, v in logits.items()}
     torch.save(
         {"logits": scores, "indices": indices, "labels": labels, "seeds": seeds},
