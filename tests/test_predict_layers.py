@@ -6,13 +6,13 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from rl.deepseek import banking, predict_layers, stream
+from rl.deepseek import banking, lowdim, predict_layers, stream
 from rl.deepseek.all_layers import AllLayerClassifier
 from rl.deepseek.offload import load_backbone
 from tests.test_offload import _stage
 
 
-@pytest.mark.parametrize("arm", ["lora", "joint"])
+@pytest.mark.parametrize("arm", ["lora", "joint", "both"])
 def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
     reference = _stage(tmp_path, monkeypatch)
     words = ["[pad]", "[bos]", "[unk]", "refund", "lost", "card", "Intent", ":"]
@@ -32,11 +32,13 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
         classes=len(classes),
     ).eval()
     model.set_mhc(arm == "joint")
+    if arm == "both":
+        lowdim.configure(model, arm)
     texts = ["refund", "lost card"]
     ids, mask = banking.pad(tok, banking.encode(tok, texts))
     with torch.no_grad():
         for name, param in model.named_parameters():
-            if param.requires_grad and name.endswith((".rows", ".lora_b")):
+            if param.requires_grad and name.endswith((".rows", ".lora_b", ".delta")):
                 param.add_(0.01 * torch.randn_like(param))
         # make each input its own nearest-centroid target to check ordering and class mapping.
         features = []
@@ -50,7 +52,7 @@ def test_local_cli_restores_snapshot(tmp_path, monkeypatch, capsys, arm):
     file = tmp_path / "adapter.pt"
     torch.save(
         {
-            "snapshot": model.snapshot(),
+            "snapshot": lowdim._snapshot(model) if arm == "both" else model.snapshot(),
             "classes": classes,
             "arm": arm,
             "seed": 41,
