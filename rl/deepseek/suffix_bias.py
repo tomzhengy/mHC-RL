@@ -148,7 +148,14 @@ def main():
         help="fit one scalar on this stream pair at rate 0.1, using one-based indices",
     )
     parser.add_argument("--freeze-head", action="store_true", help="keep the warm classifier fixed")
+    parser.add_argument(
+        "--all-pairs",
+        action="store_true",
+        help="evaluate both head settings and adjust the full pair family with Holm",
+    )
     args = parser.parse_args()
+    if args.all_pairs and (args.freeze_head or args.pair):
+        parser.error("--all-pairs runs both head settings over every pair")
     tokenizer = AutoTokenizer.from_pretrained(stream.MODEL_ID, revision=stream.REVISION)
     ids, mask, y, splits, names = banking.prepare(args.data, tokenizer, False)
     digest = hashlib.sha256(ids.numpy().tobytes() + mask.numpy().tobytes()).hexdigest()
@@ -164,6 +171,19 @@ def main():
         torch.testing.assert_close(head["weights"], weights, atol=0, rtol=0)
     control, _ = _classifier(weights, heads[seeds[0]], 0.0)
     tune._replay(control, cache["streams"], cache["branch"], cache["features"], 128)
+    if args.all_pairs:
+        from . import pair_sweep
+
+        return pair_sweep.run(
+            weights,
+            heads,
+            cache,
+            y,
+            splits,
+            args.output,
+            args.holdout,
+            lambda: banking.fresh(args.data, tokenizer),
+        )
     selected, losses = fit_grid(weights, heads, cache, y, splits, args.pair, args.freeze_head)
     args.output.mkdir(exist_ok=False, parents=True)
     for arm, group in selected.items():

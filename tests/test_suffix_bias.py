@@ -69,3 +69,15 @@ def test_frozen_classifier_fits_exactly_one_scalar():
     state = fitted["bias"][41]
     assert state["pair"] == [1, 4] and state["shift"] != 0
     assert (state["weights"]["hc_base"] != weights["hc_base"]).sum() == 4
+
+
+def test_exact_p_keeps_seeds_paired_and_holm_is_monotone():
+    from rl.deepseek import pair_sweep
+
+    # two identical seeds with three wins have three independent signs.
+    assert pair_sweep._exact_p(torch.ones(2, 3, dtype=torch.long)) == 0.25
+    assert pair_sweep._exact_p(torch.tensor([[1, -1], [1, -1]])) == 1.0
+    assert pair_sweep._exact_p(torch.tensor([[1, 1, 1], [1, 0, 0]])) == 0.25
+    cases = [{"exact_p": v} for v in (0.125, 0.0625, 0.0625, 1.0)]
+    pair_sweep._holm(cases)
+    assert [x["holm_p"] for x in cases] == [0.25, 0.25, 0.25, 1.0]
