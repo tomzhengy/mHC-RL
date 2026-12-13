@@ -133,3 +133,24 @@ def test_misaligned_rows_and_invalid_logits(runs, source, filename, key):
     torch.save(data, path)
     with pytest.raises(ValueError, match=key):
         assess.assess(*runs, None)
+
+
+def test_last_bias_uses_paired_control_and_checks_seeds(runs):
+    source, _, data = runs
+    root = data / "last"
+    root.mkdir()
+    recipe = json.loads((source / "recipe.json").read_text())
+    recipe["arm"] = "last_bias"
+    for seed in recipe["seeds"]:
+        record = torch.load(source / str(seed) / "fresh.pt", weights_only=True)
+        record["logits"] = {"last_bias": record["logits"]["lora"]}
+        (root / str(seed)).mkdir()
+        torch.save(record, root / str(seed) / "fresh.pt")
+    (root / "recipe.json").write_text(json.dumps(recipe))
+    out = assess.assess(*runs, None, last_bias=root)["fresh_last_bias_exploratory"]
+    assert out["mean"]["last_bias"] == out["mean"]["lora"]
+    assert out["paired_accuracy_delta_ci95"] == [0, 0]
+    recipe["seeds"].pop()
+    (root / "recipe.json").write_text(json.dumps(recipe))
+    with pytest.raises(ValueError, match="unpaired"):
+        assess.assess(*runs, None, last_bias=root)
