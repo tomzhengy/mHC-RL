@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer
 
-from . import banking, stream
+from . import banking, lowdim, stream
 from .all_layers import AllLayerClassifier
 from .offload import load_backbone
 
@@ -36,7 +36,11 @@ def predict(
     with redirect_stdout(sys.stderr):
         backbone = load_backbone(weights, "cuda", resident_layers)
     model = AllLayerClassifier(*backbone, classes=len(classes), rank=8).eval()
-    model.restore(saved["snapshot"])
+    if saved.get("arm") in ("both", "last_bias"):
+        lowdim.configure(model, saved["arm"])
+        lowdim.restore(model, saved)
+    else:
+        model.restore(saved["snapshot"])
     logits = model(ids, mask)
     if not torch.isfinite(logits).all():
         raise ValueError("nonfinite prediction logits")

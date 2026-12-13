@@ -51,14 +51,11 @@ def pad(tokenizer, sequences):
     return ids, mask
 
 
-def prepare(root: Path, tokenizer, smoke: bool):
+def _pool(root: Path, tokenizer):
     train, test = _read(root, "train"), _read(root, "test")
     names = sorted({name for _, name in train})
     if len(names) != 77 or len(test) != 3080 or {name for _, name in test} != set(names):
         raise ValueError("unexpected banking77 labels or split")
-    if smoke:
-        names = names[:4]
-    categories = {name: i for i, name in enumerate(names)}
     text = [s for s, _ in test + train]
     encoded = encode(tokenizer, text)
     normalized = [" ".join(s.casefold().split()) for s in text]
@@ -72,6 +69,10 @@ def prepare(root: Path, tokenizer, smoke: bool):
         seen.add(normalized[i])
         prompts.add(key)
         pool[name].append(i)
+    return names, test + train, encoded, pool, len(test)
+
+
+def _select(pool, names, test_size, smoke):
     # the smoke test only uses training rows, including for its mock evaluation.
     rng = random.Random(1234)
     selected = {"train": [], "val": [], "test": []}
@@ -82,13 +83,38 @@ def prepare(root: Path, tokenizer, smoke: bool):
         selected["val"].extend(rows[a:b])
         selected["test"].extend(rows[b:])
     if not smoke:
-        selected["test"] = list(range(len(test)))
+        selected["test"] = list(range(test_size))
+    return selected
+
+
+def prepare(root: Path, tokenizer, smoke: bool):
+    names, records, encoded, pool, test_size = _pool(root, tokenizer)
+    if smoke:
+        names = names[:4]
+    categories = {name: i for i, name in enumerate(names)}
+    selected = _select(pool, names, test_size, smoke)
     indices = []
     splits = {}
     for key, rows in selected.items():
         splits[key] = torch.arange(len(indices), len(indices) + len(rows))
         indices.extend(rows)
-    labels = [name for _, name in test + train]
+    labels = [name for _, name in records]
     y = torch.tensor([categories[labels[i]] for i in indices])
     ids, mask = pad(tokenizer, [encoded[i] for i in indices])
     return ids, mask, y, splits, names
+
+
+def fresh(root: Path, tokenizer, *, size: int = 3072):
+    """sample unused requests from the de-duplicated train pool. indices refer to train.csv."""
+    names, records, encoded, pool, offset = _pool(root, tokenizer)
+    used = set()
+    for smoke in (False, True):
+        for rows in _select(pool, names[:4] if smoke else names, offset, smoke).values():
+            used.update(rows)
+    remaining = sorted(i for group in pool.values() for i in group if i not in used)
+    if not 1 <= size <= len(remaining):
+        raise ValueError("invalid fresh holdout size")
+    selected = random.Random(20261212).sample(remaining, size)
+    ids, mask = pad(tokenizer, [encoded[i] for i in selected])
+    labels = torch.tensor([names.index(records[i][1]) for i in selected])
+    return ids, mask, labels, torch.tensor(selected) - offset
